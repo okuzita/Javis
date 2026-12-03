@@ -274,6 +274,9 @@ function beep() {
 
 /* ---------- Gemini ---------- */
 const API = "https://generativelanguage.googleapis.com/v1beta/models";
+const FALLBACK_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
+let modelList = null, lastModel = "";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function apiCall(url, opts) {
   const res = await fetch(url, opts);
@@ -287,20 +290,28 @@ async function apiCall(url, opts) {
   return data;
 }
 
-// Sucht automatisch ein funktionierendes Flash-Modell, falls das eingestellte nicht existiert
-async function findModel() {
-  const data = await apiCall(API + "?pageSize=200", { headers: { "x-goog-api-key": cfg.key } });
-  const names = (data.models || [])
-    .filter(m => (m.supportedGenerationMethods || []).indexOf("generateContent") >= 0)
-    .map(m => m.name.replace(/^models\//, ""));
-  if (names.indexOf("gemini-flash-latest") >= 0) return "gemini-flash-latest";
-  const bad = /(image|tts|audio|live|embed|vision|thinking|exp|lite|learnlm|gemma|robotics|computer)/;
-  const ver = n => parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
-  const best = list => list.sort((a, b) => ver(b) - ver(a) || a.length - b.length)[0];
-  return best(names.filter(n => /^gemini-.*flash/.test(n) && !bad.test(n) && !/preview/.test(n)))
-      || best(names.filter(n => /^gemini-.*flash/.test(n) && !bad.test(n)))
-      || best(names.filter(n => /^gemini/.test(n) && !bad.test(n)))
-      || names[0];
+const isNotFound = e => e.status === 404 || /not found|not supported|no longer available|deprecated/i.test(e.message || "");
+const isBusy = e => [429, 500, 503].indexOf(e.status) >= 0 || /high demand|overloaded|unavailable|try again later|quota|exhausted|rate limit/i.test(e.message || "");
+
+// Alle passenden Gemini-Modelle, das beste zuerst (als Ausweich-Liste)
+async function getModels() {
+  if (modelList) return modelList;
+  try {
+    const data = await apiCall(API + "?pageSize=200", { headers: { "x-goog-api-key": cfg.key } });
+    const bad = /(image|tts|audio|live|embed|vision|thinking|exp|learnlm|gemma|robotics|computer|native|aqa)/;
+    const ver = n => parseFloat((n.match(/(\d+(?:\.\d+)?)/) || [])[1] || 0);
+    const score = n => (/flash/.test(n) ? 100 : /pro/.test(n) ? 60 : 0) - (/lite/.test(n) ? 30 : 0)
+      - (/preview/.test(n) ? 15 : 0) + (/latest/.test(n) ? 8 : 0) + ver(n);
+    const names = (data.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).indexOf("generateContent") >= 0)
+      .map(m => m.name.replace(/^models\//, ""))
+      .filter(n => /^gemini/.test(n) && !bad.test(n));
+    modelList = names.length ? names.sort((a, b) => score(b) - score(a)) : FALLBACK_MODELS.slice();
+  } catch (e) {
+    if (!isNotFound(e) && !isBusy(e)) throw e;
+    modelList = FALLBACK_MODELS.slice();
+  }
+  return modelList;
 }
 
 function extract(data) {
@@ -311,7 +322,7 @@ function extract(data) {
   return `Dazu möchte ich lieber nichts sagen, ${anrede()}.`;
 }
 
-async function askAI(q, withHistory) {
+async function askAI(q, withHistory, onStatus) {
   const system = "Du bist JARVIS, ein hochintelligenter persönlicher KI-Assistent. Du sprichst Deutsch, bist höflich, ruhig, "
     + `trocken-britisch humorvoll und leicht ironisch. Du sprichst den Nutzer mit "${anrede()}" an`
     + (cfg.name ? ` (Name: ${cfg.name})` : "") + ". Antworte kurz und präzise (meist 1–3 Sätze), ohne Markdown, "
@@ -321,27 +332,43 @@ async function askAI(q, withHistory) {
   const body = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents });
   const call = model => apiCall(`${API}/${encodeURIComponent(model)}:generateContent`,
     { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": cfg.key }, body });
+  const status = t => { if (onStatus) onStatus(t); };
 
-  const model = cfg.model || DEFAULT_MODEL;
-  try {
-    return extract(await call(model));
-  } catch (e) {
-    if (e.status === 404 || /not found|not supported|no longer available|deprecated/i.test(e.message)) {
-      const m = await findModel();
-      if (m && m !== model) {
-        cfg.model = m; LS.set("cfg", cfg); $("sModel").value = m;
-        return extract(await call(m));
+  const first = cfg.model || DEFAULT_MODEL;
+  const order = [first];
+  let lastErr = null, firstMissing = false;
+  for (let i = 0; i < order.length && i < 6; i++) {
+    const m = order[i];
+    try {
+      const text = extract(await call(m));
+      lastModel = m;
+      if (firstMissing && m !== first) { cfg.model = m; LS.set("cfg", cfg); $("sModel").value = m; }
+      return text;
+    } catch (e) {
+      lastErr = e;
+      if (!isNotFound(e) && !isBusy(e)) throw e;          // z. B. falscher Key: sofort melden
+      if (i === 0) {
+        firstMissing = isNotFound(e);
+        if (isBusy(e) && e.status !== 429) {               // kurz warten und nochmal probieren
+          status("⏳ Google ist gerade ausgelastet – ich versuche es erneut…");
+          await sleep(1500);
+          try { const text = extract(await call(m)); lastModel = m; return text; }
+          catch (e2) { lastErr = e2; if (!isNotFound(e2) && !isBusy(e2)) throw e2; }
+        }
+        (await getModels()).forEach(x => { if (order.indexOf(x) < 0) order.push(x); });
       }
+      if (i + 1 < order.length && i + 1 < 6) status("⏳ Ich versuche ein anderes KI-Modell…");
     }
-    throw e;
   }
+  throw lastErr;
 }
 
 function friendly(e) {
   const m = e.message || "";
   if (/API key not valid|API_KEY_INVALID|invalid api key/i.test(m)) return `Der API-Key ist ungültig, ${anrede()}. Bitte prüfen Sie ihn unter dem Zahnrad.`;
+  if (e.status === 429 || /quota|exhausted|rate limit/i.test(m)) return `Das kostenlose Kontingent ist gerade aufgebraucht, ${anrede()}. Bitte warten Sie ein paar Minuten und versuchen Sie es dann erneut.`;
+  if (e.status === 500 || e.status === 503 || /high demand|overloaded|unavailable|try again later/i.test(m)) return `Die Google-Server sind gerade überlastet, ${anrede()}. Bitte versuchen Sie es in einer Minute erneut.`;
   if (e.status === 403) return `Zugriff verweigert, ${anrede()}. Bitte prüfen Sie, ob der API-Key stimmt.`;
-  if (e.status === 429) return `Zu viele Anfragen, ${anrede()}. Bitte warten Sie einen Moment.`;
   if (e instanceof TypeError) return `Keine Verbindung zum Server, ${anrede()}. Sind Sie online?`;
   return `Es gab eine Störung im System, ${anrede()}: ${m}`;
 }
@@ -359,7 +386,7 @@ async function handle(q) {
       ans = { text: `Dafür brauche ich noch meinen API-Key, ${anrede()}. Tippen Sie oben rechts auf das Zahnrad und tragen Sie ihn ein. Uhrzeit, Datum, Timer und „Öffne …“ funktionieren schon jetzt.` };
     } else {
       busy = true; setState("thinking"); show("…");
-      try { ans = { text: await askAI(q, true) }; }
+      try { ans = { text: await askAI(q, true, msg => show(msg)) }; }
       catch (e) { ans = { text: friendly(e) }; }
       busy = false;
     }
@@ -487,8 +514,8 @@ $("test").addEventListener("click", async () => {
   if (!cfg.key) { t.textContent = "❌ Bitte zuerst den API-Key eintragen."; return; }
   t.textContent = "⏳ Teste Verbindung…";
   try {
-    const a = await askAI("Bestätige in einem kurzen Satz, dass die Verbindung steht.", false);
-    t.textContent = "✅ Funktioniert! (Modell: " + (cfg.model || DEFAULT_MODEL) + ")\n" + a;
+    const a = await askAI("Bestätige in einem kurzen Satz, dass die Verbindung steht.", false, msg => { t.textContent = msg; });
+    t.textContent = "✅ Funktioniert! (Modell: " + lastModel + ")\n" + a;
   } catch (e) { t.textContent = "❌ " + friendly(e) + "\n(" + e.message + ")"; }
 });
 $("clear").addEventListener("click", () => { chat = []; LS.set("history", chat); $("testOut").textContent = "Verlauf gelöscht."; });
