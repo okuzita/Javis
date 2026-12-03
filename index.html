@@ -106,7 +106,7 @@
     <div id="hint">Tippe auf den Kern, um zu sprechen</div>
   </div>
 
-  <div id="out"><div id="boot"></div></div>
+  <div id="out"><div id="boot">⚠️ Wenn du diesen Text siehst, ist der Code unvollständig. Bitte die ganze Datei index.html neu hochladen.</div></div>
 
   <div class="chips" id="chips"></div>
 
@@ -177,4 +177,339 @@ function show(text, link) {
       clearInterval(typing);
       if (link) {
         const a = document.createElement("a");
-        a.href = link.url; a.target = "_blank"; a.rel = "noopener"; a
+        a.href = link.url; a.target = "_blank"; a.rel = "noopener"; a.textContent = "→ " + link.label + " öffnen";
+        out.appendChild(document.createTextNode("\n")); out.appendChild(a);
+      }
+    }
+    out.scrollTop = out.scrollHeight;
+  }, 18);
+}
+
+/* ---------- Sprachausgabe ---------- */
+let voice = null, unlocked = false;
+function pickVoice() {
+  if (!synth) return;
+  const v = synth.getVoices().filter(x => /^de/i.test(x.lang));
+  voice = v.find(x => /Markus|Yannick|Martin|Daniel|Viktor|male/i.test(x.name)) || v[0] || null;
+}
+if (synth) { pickVoice(); synth.onvoiceschanged = pickVoice; }
+
+// iOS erlaubt Sprachausgabe erst nach dem ersten Antippen
+function unlockSpeech() {
+  if (unlocked || !synth) return;
+  unlocked = true;
+  try { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; synth.speak(u); } catch (e) {}
+}
+document.addEventListener("touchend", unlockSpeech, { passive: true });
+document.addEventListener("click", unlockSpeech);
+
+function speak(text, link) {
+  setState();
+  show(text, link);
+  if (cfg.voice !== "1" || !synth) return;
+  const u = new SpeechSynthesisUtterance(text.replace(/[*#_`]/g, ""));
+  u.lang = "de-DE"; u.rate = 1.02; u.pitch = .85;
+  if (voice) u.voice = voice;
+  u.onstart = () => setState("speaking");
+  u.onend = u.onerror = () => { if (document.body.classList.contains("speaking")) setState(); };
+  try {
+    if (synth.speaking || synth.pending) { synth.cancel(); setTimeout(() => synth.speak(u), 150); }
+    else synth.speak(u);
+  } catch (e) {}
+}
+
+/* ---------- Lokale Befehle (ohne KI) ---------- */
+const APPS = { youtube: "https://youtube.com", google: "https://google.com", instagram: "https://instagram.com",
+  tiktok: "https://tiktok.com", spotify: "https://open.spotify.com", netflix: "https://netflix.com",
+  whatsapp: "https://web.whatsapp.com", maps: "https://maps.google.com", wetter: "https://wetter.com" };
+const WORDS = { ein: 1, eine: 1, einen: 1, zwei: 2, drei: 3, vier: 4, "fünf": 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, "fünfzehn": 15, zwanzig: 20, "dreißig": 30 };
+let timerId;
+
+function localCommand(q) {
+  let t = q.toLowerCase().replace(/[?!.]/g, "");
+  if (/wie spät|uhrzeit/.test(t))
+    return { text: `Es ist ${new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })} Uhr, ${anrede()}.` };
+  if (/welcher tag|welches datum|datum heute|den wievielten/.test(t))
+    return { text: `Heute ist ${new Date().toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}.` };
+  const open = t.match(/(?:öffne|starte|zeig mir)\s+(youtube|google|instagram|tiktok|spotify|netflix|whatsapp|maps|wetter)/);
+  if (open) {
+    const name = open[1][0].toUpperCase() + open[1].slice(1);
+    const url = APPS[open[1]];
+    let w = null;
+    try { w = window.open(url, "_blank"); } catch (e) {}
+    return { text: `Öffne ${name}, ${anrede()}.`, link: w ? null : { url, label: name } };
+  }
+  t = t.replace(/(^|\s)(einen|eine|ein|zwei|drei|vier|fünfzehn|fünf|sechs|sieben|acht|neun|zehn|zwanzig|dreißig)(?=\s)/g, (m, sp, w) => sp + WORDS[w]);
+  const tm = t.match(/timer.*?(\d+)\s*(sekunde|minute|stunde)/) || t.match(/(\d+)\s*(sekunde|minute|stunde)\w*\s*timer/);
+  if (tm) {
+    const n = +tm[1], mult = { sekunde: 1, minute: 60, stunde: 3600 }[tm[2]];
+    startTimer(n * mult);
+    const unit = tm[2][0].toUpperCase() + tm[2].slice(1) + (n === 1 ? "" : "n");
+    return { text: `Timer auf ${n} ${unit} gestellt, ${anrede()}.` };
+  }
+  if (/^(stopp|stop|sei still|ruhe|halt)$/.test(t.trim())) { if (synth) synth.cancel(); return { text: "Verstanden." }; }
+  return null;
+}
+
+function startTimer(sec) {
+  clearInterval(timerId);
+  const end = Date.now() + sec * 1000;
+  timerId = setInterval(() => {
+    const left = Math.max(0, Math.round((end - Date.now()) / 1000));
+    const h = Math.floor(left / 3600), m = Math.floor(left % 3600 / 60), s = left % 60;
+    $("timerBox").textContent = "⏱ " + (h ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+    if (!left) { clearInterval(timerId); $("timerBox").textContent = ""; beep(); speak(`Ihr Timer ist abgelaufen, ${anrede()}.`); }
+  }, 250);
+}
+function beep() {
+  try {
+    const a = new (window.AudioContext || window.webkitAudioContext)();
+    [0, .3, .6].forEach(d => {
+      const o = a.createOscillator(), g = a.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(a.destination);
+      g.gain.setValueAtTime(.2, a.currentTime + d); o.start(a.currentTime + d); o.stop(a.currentTime + d + .18);
+    });
+  } catch (e) {}
+}
+
+/* ---------- Gemini ---------- */
+const API = "https://generativelanguage.googleapis.com/v1beta/models";
+
+async function apiCall(url, opts) {
+  const res = await fetch(url, opts);
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) {
+    const err = new Error((data.error && data.error.message) || ("Fehler " + res.status));
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+// Sucht automatisch ein funktionierendes Flash-Modell, falls das eingestellte nicht existiert
+async function findModel() {
+  const data = await apiCall(API + "?pageSize=200", { headers: { "x-goog-api-key": cfg.key } });
+  const names = (data.models || [])
+    .filter(m => (m.supportedGenerationMethods || []).indexOf("generateContent") >= 0)
+    .map(m => m.name.replace(/^models\//, ""));
+  if (names.indexOf("gemini-flash-latest") >= 0) return "gemini-flash-latest";
+  const bad = /(image|tts|audio|live|embed|vision|thinking|exp|lite|learnlm|gemma|robotics|computer)/;
+  const ver = n => parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
+  const best = list => list.sort((a, b) => ver(b) - ver(a) || a.length - b.length)[0];
+  return best(names.filter(n => /^gemini-.*flash/.test(n) && !bad.test(n) && !/preview/.test(n)))
+      || best(names.filter(n => /^gemini-.*flash/.test(n) && !bad.test(n)))
+      || best(names.filter(n => /^gemini/.test(n) && !bad.test(n)))
+      || names[0];
+}
+
+function extract(data) {
+  const c = (data.candidates || [])[0];
+  const parts = (c && c.content && c.content.parts) || [];
+  const t = parts.filter(p => !p.thought).map(p => p.text || "").join("").trim();
+  if (t) return t;
+  return `Dazu möchte ich lieber nichts sagen, ${anrede()}.`;
+}
+
+async function askAI(q, withHistory) {
+  const system = "Du bist JARVIS, ein hochintelligenter persönlicher KI-Assistent. Du sprichst Deutsch, bist höflich, ruhig, "
+    + `trocken-britisch humorvoll und leicht ironisch. Du sprichst den Nutzer mit "${anrede()}" an`
+    + (cfg.name ? ` (Name: ${cfg.name})` : "") + ". Antworte kurz und präzise (meist 1–3 Sätze), ohne Markdown, "
+    + `weil deine Antworten vorgelesen werden. Aktuelles Datum und Uhrzeit: ${new Date().toLocaleString("de-DE")}.`;
+  const contents = (withHistory ? chat.slice(-20) : []).map(m => ({ role: m.role, parts: [{ text: m.text }] }));
+  contents.push({ role: "user", parts: [{ text: q }] });
+  const body = JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents });
+  const call = model => apiCall(`${API}/${encodeURIComponent(model)}:generateContent`,
+    { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": cfg.key }, body });
+
+  const model = cfg.model || DEFAULT_MODEL;
+  try {
+    return extract(await call(model));
+  } catch (e) {
+    if (e.status === 404 || /not found|not supported|no longer available|deprecated/i.test(e.message)) {
+      const m = await findModel();
+      if (m && m !== model) {
+        cfg.model = m; LS.set("cfg", cfg); $("sModel").value = m;
+        return extract(await call(m));
+      }
+    }
+    throw e;
+  }
+}
+
+function friendly(e) {
+  const m = e.message || "";
+  if (/API key not valid|API_KEY_INVALID|invalid api key/i.test(m)) return `Der API-Key ist ungültig, ${anrede()}. Bitte prüfen Sie ihn unter dem Zahnrad.`;
+  if (e.status === 403) return `Zugriff verweigert, ${anrede()}. Bitte prüfen Sie, ob der API-Key stimmt.`;
+  if (e.status === 429) return `Zu viele Anfragen, ${anrede()}. Bitte warten Sie einen Moment.`;
+  if (e instanceof TypeError) return `Keine Verbindung zum Server, ${anrede()}. Sind Sie online?`;
+  return `Es gab eine Störung im System, ${anrede()}: ${m}`;
+}
+
+/* ---------- Ablauf ---------- */
+let busy = false;
+async function handle(q) {
+  q = (q || "").trim();
+  if (!q || busy) return;
+  $("txt").value = "";
+  $("txt").blur();
+  let ans = localCommand(q);
+  if (!ans) {
+    if (!cfg.key) {
+      ans = { text: `Dafür brauche ich noch meinen API-Key, ${anrede()}. Tippen Sie oben rechts auf das Zahnrad und tragen Sie ihn ein. Uhrzeit, Datum, Timer und „Öffne …“ funktionieren schon jetzt.` };
+    } else {
+      busy = true; setState("thinking"); show("…");
+      try { ans = { text: await askAI(q, true) }; }
+      catch (e) { ans = { text: friendly(e) }; }
+      busy = false;
+    }
+  }
+  chat.push({ role: "user", text: q }, { role: "model", text: ans.text });
+  chat = chat.slice(-60); LS.set("history", chat);
+  speak(ans.text, ans.link);
+}
+$("form").addEventListener("submit", e => { e.preventDefault(); unlockSpeech(); handle($("txt").value); });
+
+/* ---------- Schnellbefehle ---------- */
+["Wie spät ist es?", "Welcher Tag ist heute?", "Timer für 1 Minute", "Erzähl mir einen Witz", "Öffne YouTube"].forEach(c => {
+  const b = document.createElement("button");
+  b.type = "button"; b.textContent = c;
+  b.addEventListener("click", () => handle(c));
+  $("chips").appendChild(b);
+});
+
+/* ---------- Spracheingabe ---------- */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, listening = false, heard = "", done = true, silence;
+
+function startListen() {
+  if (!SR) {
+    speak(`Ihr Browser unterstützt hier leider keine Spracheingabe, ${anrede()}. Tippen Sie ins Textfeld und nutzen Sie das Mikrofon Ihrer Tastatur.`);
+    return;
+  }
+  if (synth) synth.cancel();
+  heard = ""; done = false;
+  try {
+    rec = new SR();
+    rec.lang = "de-DE"; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
+    rec.onresult = e => {
+      let txt = "", fin = false;
+      for (let i = 0; i < e.results.length; i++) { txt += e.results[i][0].transcript; if (e.results[i].isFinal) fin = true; }
+      heard = txt; out.textContent = "„" + txt + "“";
+      clearTimeout(silence);
+      if (fin) finishListen(); else silence = setTimeout(finishListen, 1800);
+    };
+    rec.onerror = e => {
+      if (done) return;
+      done = true; listening = false; clearTimeout(silence); setState();
+      const msg = {
+        "not-allowed": `Ich darf das Mikrofon nicht benutzen, ${anrede()}. Bitte erlauben Sie den Zugriff in den Einstellungen.`,
+        "service-not-allowed": `Spracheingabe ist hier gesperrt, ${anrede()}. Tippen Sie ins Textfeld und nutzen Sie das Mikrofon Ihrer Tastatur.`,
+        "no-speech": `Ich habe nichts gehört, ${anrede()}.`,
+        "audio-capture": `Kein Mikrofon gefunden, ${anrede()}.`,
+        "network": `Für die Spracheingabe fehlt die Verbindung, ${anrede()}.`
+      }[e.error];
+      if (msg) speak(msg);
+    };
+    rec.onend = () => { if (!done) finishListen(); };
+    rec.start();
+    listening = true; setState("listening"); out.textContent = "Ich höre…";
+    silence = setTimeout(finishListen, 10000);
+  } catch (err) {
+    done = true; listening = false; setState();
+    speak(`Die Spracheingabe konnte nicht starten, ${anrede()}. Nutzen Sie bitte das Textfeld.`);
+  }
+}
+function finishListen() {
+  if (done) return;
+  done = true; listening = false; clearTimeout(silence);
+  try { rec.stop(); } catch (e) {}
+  setState();
+  if (heard.trim()) handle(heard);
+  else show(`Ich habe nichts verstanden, ${anrede()}. Tippen Sie nochmal auf den Kern.`);
+}
+function toggleListen() { unlockSpeech(); if (listening) finishListen(); else startListen(); }
+$("core").addEventListener("click", toggleListen);
+$("mic").addEventListener("click", toggleListen);
+
+/* ---------- Animierte Welle um den Kern ---------- */
+const wc = $("wave"), wx = wc.getContext("2d");
+function sizeWave() { const r = wc.getBoundingClientRect(); wc.width = Math.round(r.width * 2); wc.height = Math.round(r.height * 2); }
+sizeWave(); window.addEventListener("resize", sizeWave);
+(function loop(t) {
+  const cl = document.body.classList;
+  wx.clearRect(0, 0, wc.width, wc.height);
+  if ((cl.contains("listening") || cl.contains("speaking")) && wc.width) {
+    const cx = wc.width / 2, cy = wc.height / 2, base = wc.width * .4;
+    wx.strokeStyle = "#00e5ff"; wx.lineWidth = 4; wx.shadowColor = "#00e5ff"; wx.shadowBlur = 12;
+    for (let i = 0; i < 64; i++) {
+      const a = i / 64 * Math.PI * 2;
+      const v = (Math.sin(t / 110 + i * .9) + Math.sin(t / 73 + i * 2.3) + 2) / 4 * wc.width * .09 + 4;
+      wx.beginPath();
+      wx.moveTo(cx + Math.cos(a) * base, cy + Math.sin(a) * base);
+      wx.lineTo(cx + Math.cos(a) * (base + v), cy + Math.sin(a) * (base + v));
+      wx.stroke();
+    }
+  }
+  requestAnimationFrame(loop);
+})(0);
+
+/* ---------- Panels ---------- */
+function fillSettings() {
+  $("sName").value = cfg.name; $("sTitle").value = cfg.title; $("sKey").value = cfg.key;
+  $("sModel").value = cfg.model; $("sVoice").value = cfg.voice; $("testOut").textContent = "";
+}
+function readSettings() {
+  return { name: $("sName").value.trim(), title: $("sTitle").value, key: $("sKey").value.trim(),
+           model: $("sModel").value.trim(), voice: $("sVoice").value };
+}
+function openPanel(id) {
+  if (id === "settings") fillSettings();
+  if (id === "history") {
+    const list = $("histList"); list.innerHTML = "";
+    chat.forEach(m => { const el = document.createElement("div");
+      el.className = "msg " + (m.role === "user" ? "u" : "a"); el.textContent = m.text; list.appendChild(el); });
+    if (!chat.length) list.textContent = "Noch keine Einträge.";
+  }
+  $(id).classList.add("open");
+}
+document.querySelectorAll("[data-close]").forEach(b => b.addEventListener("click", () => b.closest(".panel").classList.remove("open")));
+$("setBtn").addEventListener("click", () => openPanel("settings"));
+$("histBtn").addEventListener("click", () => openPanel("history"));
+$("save").addEventListener("click", () => {
+  cfg = readSettings(); LS.set("cfg", cfg);
+  $("settings").classList.remove("open");
+  speak(`Einstellungen gespeichert, ${anrede()}.`);
+});
+$("test").addEventListener("click", async () => {
+  cfg = readSettings(); LS.set("cfg", cfg);
+  const t = $("testOut");
+  if (!cfg.key) { t.textContent = "❌ Bitte zuerst den API-Key eintragen."; return; }
+  t.textContent = "⏳ Teste Verbindung…";
+  try {
+    const a = await askAI("Bestätige in einem kurzen Satz, dass die Verbindung steht.", false);
+    t.textContent = "✅ Funktioniert! (Modell: " + (cfg.model || DEFAULT_MODEL) + ")\n" + a;
+  } catch (e) { t.textContent = "❌ " + friendly(e) + "\n(" + e.message + ")"; }
+});
+$("clear").addEventListener("click", () => { chat = []; LS.set("history", chat); $("testOut").textContent = "Verlauf gelöscht."; });
+
+/* ---------- Boot-Sequenz ---------- */
+(async function boot() {
+  const lines = ["> Initialisiere Systeme…", "> Lade Sprachmodule…", "> Verbinde neuronales Netz…", "> JARVIS online."];
+  const b = $("boot");
+  b.textContent = "";
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  for (const l of lines) {
+    for (const ch of l) { if (!b.isConnected) return; b.textContent += ch; await wait(18); }
+    b.textContent += "\n"; await wait(200);
+  }
+  await wait(300);
+  if (!b.isConnected) return;
+  const h = new Date().getHours();
+  const gruss = h < 5 ? "Guten Abend" : h < 11 ? "Guten Morgen" : h < 18 ? "Guten Tag" : "Guten Abend";
+  show(`${gruss}, ${anrede()}. Alle Systeme sind einsatzbereit. Wie kann ich helfen?`
+    + (cfg.key ? "" : "\n\nTipp: Trage oben rechts unter ⚙ deinen Gemini API-Key ein, damit ich alles beantworten kann."));
+})();
+</script>
+</body>
+</html>
